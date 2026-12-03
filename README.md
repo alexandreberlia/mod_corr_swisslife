@@ -1765,47 +1765,80 @@ et non comme :
 IMPULSE RESPONSE FUNCTIONS (IRF)
 --------------------------------
 
-Les fonctions de réponse impulsionnelle mesurent
-la réaction dynamique des variables du système
-suite à un choc exogène sur l'une d'elles.
+## Fonctions de réponse impulsionnelle
 
-Question économique :
+Les fonctions de réponse impulsionnelle, ou **IRF**, mesurent la réaction dynamique des variables d’un modèle VAR ou VECM à la suite d’un choc inattendu sur l’une d’entre elles.
 
-    Que se passe-t-il lorsqu'une variable
-    subit un choc inattendu ?
+### Construction
 
-Exemple :
+Les IRF reposent sur la représentation moyenne mobile, dite représentation de Wold :
 
-    Industrial Production
-            ↓
-          GDP
 
-L'IRF permet de mesurer :
+  Y(t) = μ + Σ Ψ(h) ε(t-h)
 
-    - la direction du choc
-    - son amplitude
-    - sa durée
-    - sa vitesse de dissipation
+Le coefficient `Ψ(h)[j,k]` représente la réponse de la variable `j`, à l’horizon `h`, à un choc unitaire sur l’innovation `k`.
 
-Lecture :
+Pour un choc d’amplitude `δ`, la réponse est :
 
-    Axe horizontal
-        → horizon temporel
+    Réponse(h,j,k) = δ × Ψ(h)[j,k]
 
-    Axe vertical
-        → réponse de la variable
+Les coefficients `Ψ(h)` peuvent être calculés avec le module `coeff_ma_var`.
 
-Une réponse positive signifie :
+Une IRF n’est pas une prévision inconditionnelle. Elle représente une projection dynamique conditionnelle : elle indique comment une variable devrait évoluer selon le modèle si un choc donné survenait.
 
-    la variable augmente après le choc.
+### Amplitude du choc
 
-Une réponse négative signifie :
+Dans une IRF orthogonalisée, le choc correspond généralement à un écart-type de l’innovation concernée. Le module `unite_amplitude_choc` permet d’exprimer cette amplitude dans l’unité de la variable étudiée.
 
-    la variable diminue après le choc.
+### Orthogonalisation des innovations
 
-L'IRF constitue généralement l'outil principal
-d'interprétation économique des modèles VAR.
+Les innovations d’un VAR ou d’un VECM peuvent être corrélées entre les équations à une même date. Cette corrélation contemporaine ne doit pas être confondue avec la corrélation sérielle des résidus, contrôlée notamment par le test de Hosking.
 
+La décomposition de Cholesky permet de construire des chocs décorrélés et de variance unitaire :
+
+
+Σ(ε) = P × P'
+
+Les innovations de forme réduite peuvent alors être représentées ainsi :
+
+    ε(t) = P × u(t)
+
+Les IRF orthogonalisées sont données par :
+
+    Θ(h) = Ψ(h) × P
+
+Le coefficient `Θ(h)[j,k]` mesure la réponse de la variable `j`, à l’horizon `h`, à un choc orthogonalisé sur la variable `k`.
+
+L’ordre des variables impose une identification récursive :
+
+- la première variable ne réagit immédiatement qu’à son propre choc ;
+- la deuxième réagit immédiatement aux chocs des deux premières variables ;
+- les variables suivantes réagissent aux chocs des variables placées avant elles.
+
+L’ordre de Cholesky influence donc les IRF obtenues.
+
+### Permutations de Cholesky
+
+Les modules de permutation estiment les IRF pour plusieurs ordres des variables, puis les replacent dans un ordre commun.
+
+Ils permettent de tracer :
+
+- les IRF propres à chaque ordre ;
+- une IRF globale, calculée par moyenne ou médiane ;
+- une enveloppe de sensibilité fondée sur les quantiles des différents ordres.
+
+L’IRF médiane est moins dépendante d’un ordre unique, mais elle n’est pas totalement indépendante de l’identification de Cholesky. L’enveloppe obtenue mesure la sensibilité à l’ordre et ne constitue pas un intervalle de confiance statistique.
+
+### Lecture
+
+- **Axe horizontal** : nombre de périodes après le choc.
+- **Axe vertical** : réponse de la variable.
+- **Réponse positive** : augmentation de la variable après le choc.
+- **Réponse négative** : diminution de la variable après le choc.
+- **Retour vers zéro** : effet transitoire.
+- **Réponse persistante** : effet durable ou permanent.
+
+Les IRF permettent ainsi d’analyser la direction, l’amplitude, la durée et la vitesse de dissipation d’un choc. Elles constituent l’un des principaux outils d’interprétation économique des modèles VAR et VECM.
 
 FORECAST ERROR VARIANCE DECOMPOSITION (FEVD)
 --------------------------------
