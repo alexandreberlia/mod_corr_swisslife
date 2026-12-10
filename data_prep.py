@@ -187,14 +187,52 @@ def indicators_to_long(indicators, tickers=None, field_level: int | None = None)
 # ---------------------------------------------------------------------------
 # 2. Variables issues des prix + cible
 # ---------------------------------------------------------------------------
+def _demi_vie(echelle: float) -> float:
+    """Demi-vie équivalente à une échelle de temps S (convention de Baz et al., 2015)."""
+    return np.log(0.5) / np.log(1 - 1 / echelle)
+
+
+def variables_momentum(prices: pd.DataFrame, sigma: pd.Series,
+                       horizons=(1, 5, 21, 63, 126, 252),
+                       macd=((4, 12), (8, 24), (32, 96))) -> pd.DataFrame:
+    """Momentum normalisé par la volatilité (format long, date x titre).
+
+    ret_norm_k  = r(t-k -> t) / (sigma_t * racine(k))     k en séances : 1 j, 5 j, 1 mois,
+                                                           3 mois, 6 mois, 1 an
+    macd_S_L    = (MME_S - MME_L) / écart-type 63 j du cours, puis divisé par son propre
+                  écart-type sur 252 j (Baz et al., 2015).
+    """
+    close_col = "Adj Close" if "Adj Close" in prices.columns else "Close"
+    lc = np.log(prices[close_col]).groupby(level="ticker", group_keys=False)
+    out = pd.DataFrame(index=prices.index)
+    for k in horizons:
+        out[f"ret_norm_{k}j"] = lc.diff(k) / (sigma * np.sqrt(k))
+    px = prices[close_col].groupby(level="ticker", group_keys=False)
+    for S, L in macd:
+        def _macd(p, S=S, L=L):
+            q = (p.ewm(halflife=_demi_vie(S)).mean() - p.ewm(halflife=_demi_vie(L)).mean()) \
+                / p.rolling(63).std()
+            return q / q.rolling(252).std()
+        out[f"macd_{S}_{L}"] = px.apply(_macd)
+    return out
+
+
 def price_features(prices: pd.DataFrame, horizon: int = 1,
-                   target: str = "return") -> pd.DataFrame:
+                   target: str = "return", variables: str = "classiques",
+                   plafond_cible: float = 20.0, span_vol: int = 60) -> pd.DataFrame:
     """Transforme les prix (non stationnaires) en variables stationnaires + cible.
 
     prices : format long (date, ticker) avec au moins Close (ou Adj Close) et Volume.
     horizon: h, la cible porte sur la période t -> t+h.
     target : "return"    -> log(P_{t+h} / P_t)
              "direction" -> 1 si ce rendement est positif, sinon 0
+             "return_vol" -> rendement normalisé par la vol : r(t -> t+h) / (sigma_t * racine(h)),
+                            plafonné à +-plafond_cible (20). sigma_t = écart-type des rendements
+                            quotidiens, moyenne exponentielle sur span_vol (60) séances,
+                            connu en t (aucune fuite).
+    variables : "classiques" -> ret_1d, ret_5d, ret_20d, vol_20d, volume_rel
+                "momentum"   -> rendements normalisés 1 j, 5 j, 21 j, 63 j, 126 j, 252 j
+                                + MACD 4/12, 8/24, 32/96 (voir variables_momentum)
 
     Les prix bruts NE sont PAS conservés comme variables : leur niveau dépend
     de l'action et de l'époque, et le modèle s'en servirait mal.
@@ -204,6 +242,27 @@ def price_features(prices: pd.DataFrame, horizon: int = 1,
     log_close = np.log(prices[close_col])
     lc = log_close.groupby(level="ticker", group_keys=False)
 
+    ret_1d = lc.diff(1)
+    sigma = ret_1d.groupby(level="ticker", group_keys=False) \
+        .apply(lambda s: s.ewm(span=span_vol, min_periods=20).std())
+
+    if variables == "momentum":
+        feats = variables_momentum(prices, sigma)
+    else:
+        feats = _variables_classiques(prices, g, lc)
+
+    # Cible : uniquement du futur, décalé de -h à l'intérieur de chaque ticker
+    fwd = lc.shift(-horizon) - log_close
+    if target == "direction":
+        feats["target"] = (fwd > 0).astype(float).where(fwd.notna())
+    elif target == "return_vol":
+        feats["target"] = (fwd / (sigma * np.sqrt(horizon))).clip(-plafond_cible, plafond_cible)
+    else:
+        feats["target"] = fwd
+    return feats
+
+
+def _variables_classiques(prices, g, lc) -> pd.DataFrame:
     feats = pd.DataFrame(index=prices.index)
     feats["ret_1d"] = lc.diff(1)
     feats["ret_5d"] = lc.diff(5)
@@ -214,10 +273,6 @@ def price_features(prices: pd.DataFrame, horizon: int = 1,
         vol = prices["Volume"].replace(0, np.nan)
         vol_ma = g["Volume"].apply(lambda s: s.replace(0, np.nan).rolling(20).mean())
         feats["volume_rel"] = np.log(vol / vol_ma)          # volume du jour vs moyenne 20 j
-
-    # Cible : uniquement du futur, décalé de -h à l'intérieur de chaque ticker
-    fwd = lc.shift(-horizon) - log_close
-    feats["target"] = (fwd > 0).astype(float).where(fwd.notna()) if target == "direction" else fwd
     return feats
 
 
@@ -370,7 +425,7 @@ def prepare_dataset(prices,
                     max_jours: int = 10,
                     regime_col: str | None = None,
                     seuils_regime: tuple[float, float] | None = None,
-                    variables_prix: bool = True,
+                    variables_prix: bool | str = True,
                     scaler: "Scaler | None" = None,
                     score_min: float | None = None,
                     score_max: float | None = None,
@@ -398,6 +453,9 @@ def prepare_dataset(prices,
       seuils_regime  : (25, 75) par défaut : ajoute deux indicatrices 0/1, régime bas et élevé.
 
     variables_prix : False pour retirer les rendements / volatilité calculés sur les prix.
+                     "momentum" pour les remplacer par les rendements normalisés (1 j à 1 an)
+                     et les 3 MACD (voir variables_momentum).
+    target         : "return", "direction", ou "return_vol" (rendement / vol, plafonné à +-20).
     scaler         : normalisation déjà apprise (celle de l'entraînement du modèle). À passer
                      pour préparer de NOUVELLES données en vue d'une prédiction (prevision.py) :
                      elles sont alors normalisées exactement comme à l'entraînement.
@@ -414,7 +472,8 @@ def prepare_dataset(prices,
     from signaux import SEUIL_BAS, SEUIL_HAUT, SIGNAUX, calcul_signaux, memoire_signaux
 
     prices_long = prices if _is_long(prices) else to_long(prices)
-    data = price_features(prices_long, horizon=horizon, target=target)
+    data = price_features(prices_long, horizon=horizon, target=target,
+                          variables="momentum" if variables_prix == "momentum" else "classiques")
     if not variables_prix:
         data = data[["target"]]
     no_scale: list[str] = []
@@ -515,7 +574,7 @@ def prepare_dataset(prices,
     # Normalisation apprise sur le train uniquement
     train = data["split"] == "train"
     scale_cols = [c for c in feature_cols + regime_cols if c not in no_scale] \
-        + (["target"] if scale_target and target == "return" else [])
+        + (["target"] if scale_target and target in ("return", "return_vol") else [])
     if scaler is None:
         scaler = Scaler().fit(data.loc[train, scale_cols])
     else:
