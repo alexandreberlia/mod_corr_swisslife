@@ -271,3 +271,134 @@ def graphique(S: dict, capital: float = 100_000, fichier: str = "strategie_vs_bh
     print("Graphique enregistré :", chemin)
     plt.show()
     return fig
+
+
+# ---------------------------------------------------------------------------
+# 5. Variante « lignes » : seuils, plusieurs lignes par titre, stop
+# ---------------------------------------------------------------------------
+def strategie_lignes(pred: pd.DataFrame, close: pd.DataFrame, col: str | None = None,
+                     seuil_achat: float = 0.0, seuil_sortie: float | None = 0.0,
+                     stop: float | None = 0.08, stop_suiveur: bool = False,
+                     max_positions: int = 10, max_par_titre: int = 2, ecart_min: int = 3,
+                     taille: str = "egale", vol_cible: float = 0.15, span_vol: int = 60,
+                     capital: float = 100_000, couts_bps: float = 0.0,
+                     titres_entiers: bool = False) -> dict:
+    """Portefeuille long-only fait de LIGNES (comme votre ancien backtest).
+
+    Chaque soir t, dans cet ordre, au cours de clôture de t :
+      1. stop      : une ligne est vendue si le cours est tombé de `stop` (8 %) sous son prix
+                     d'entrée ; avec stop_suiveur=True, sous le plus haut atteint depuis l'entrée.
+                     None = pas de stop.
+      2. sortie    : toutes les lignes d'un titre sont vendues si sa prévision < seuil_sortie.
+                     None = pas de sortie sur signal (stop seul).
+      3. achats    : une NOUVELLE ligne est ouverte si prévision > seuil_achat, que le titre a
+                     moins de `max_par_titre` lignes, que la dernière entrée sur ce titre date
+                     d'au moins `ecart_min` séances, et que le portefeuille a moins de
+                     `max_positions` lignes. Les plus fortes prévisions passent en premier.
+    Taille d'une ligne : "egale" -> valeur du portefeuille / max_positions
+                         "vol"   -> idem x (vol_cible / vol du titre), plafonné à 1 part
+    Les seuils sont en unités de la prévision (sigma si la cible est return_vol).
+    Renvoie le même dictionnaire que strategie() (evaluer, pnl_par_annee, graphique
+    fonctionnent tels quels) + 'trades', le journal des lignes.
+    """
+    col = col or next(c for c in pred.columns if c not in ("target", "y"))
+    p = pred[col].copy()
+    p.index = p.index.set_names(["date", "ticker"])
+    s = p.unstack("ticker").sort_index()
+    s.index = pd.to_datetime(s.index)
+    dates = s.index
+    close = close.reindex(columns=s.columns)
+    px = close.ffill().reindex(dates)
+    vol = (np.log(close).diff().ewm(span=span_vol, min_periods=20).std() * np.sqrt(AN)).reindex(dates)
+    frais = couts_bps / 1e4
+
+    cash = capital
+    lignes = []                    # dict : ticker, qte, prix_entree, plus_haut, date_entree, i_entree
+    derniere_entree = {}
+    trades, V, W, E = [], [], [], []
+
+    def vendre(l, i, prix, motif):
+        nonlocal cash, echange
+        montant = l["qte"] * prix
+        cash += montant * (1 - frais)
+        echange += montant
+        trades.append({"ticker": l["ticker"], "date entrée": l["date"], "prix entrée": l["prix"],
+                       "date sortie": dates[i], "prix sortie": prix, "motif": motif,
+                       "séances": i - l["i"], "performance": prix / l["prix"] - 1})
+
+    for i, d in enumerate(dates):
+        prix_j = px.iloc[i]
+        echange = 0.0
+        gardees = []
+        for l in lignes:                                              # 1. stops
+            c = prix_j[l["ticker"]]
+            l["haut"] = max(l["haut"], c)
+            ref = l["haut"] if stop_suiveur else l["prix"]
+            if stop is not None and c <= ref * (1 - stop):
+                vendre(l, i, c, "stop")
+            else:
+                gardees.append(l)
+        lignes = gardees
+        if seuil_sortie is not None:                                  # 2. sortie sur signal
+            gardees = []
+            for l in lignes:
+                v = s.at[d, l["ticker"]]
+                if pd.notna(v) and v < seuil_sortie:
+                    vendre(l, i, prix_j[l["ticker"]], "signal")
+                else:
+                    gardees.append(l)
+            lignes = gardees
+
+        valeur = cash + sum(l["qte"] * prix_j[l["ticker"]] for l in lignes)
+        candidats = s.loc[d].dropna()
+        candidats = candidats[candidats > seuil_achat].sort_values(ascending=False)
+        for t, v in candidats.items():                                # 3. achats
+            if len(lignes) >= max_positions:
+                break
+            if sum(l["ticker"] == t for l in lignes) >= max_par_titre:
+                continue
+            if t in derniere_entree and i - derniere_entree[t] < ecart_min:
+                continue
+            c = prix_j[t]
+            if not np.isfinite(c) or c <= 0:
+                continue
+            part = 1 / max_positions
+            if taille == "vol":
+                vt = vol.at[d, t]
+                if not np.isfinite(vt) or vt <= 0:
+                    continue
+                part *= min(vol_cible / vt, 1.0)
+            montant = min(valeur * part, cash / (1 + frais))
+            qte = np.floor(montant / c) if titres_entiers else montant / c
+            if qte <= 0 or qte * c < 0.01 * valeur * part:
+                continue
+            cash -= qte * c * (1 + frais)
+            echange += qte * c
+            lignes.append({"ticker": t, "qte": qte, "prix": c, "haut": c, "date": d, "i": i})
+            derniere_entree[t] = i
+
+        valeur = cash + sum(l["qte"] * prix_j[l["ticker"]] for l in lignes)
+        w = pd.Series(0.0, index=s.columns)
+        for l in lignes:
+            w[l["ticker"]] += l["qte"] * prix_j[l["ticker"]] / valeur
+        V.append(valeur); W.append(w); E.append(echange / valeur)
+
+    V = pd.Series(V, index=dates)
+    rendement = V.pct_change().iloc[1:]
+    poids = pd.DataFrame(W, index=dates)
+    echange = pd.Series(E, index=dates)
+
+    c = close.loc[dates[0]:].ffill()
+    presents = c.columns[c.iloc[0].notna()]
+    v_b = (c[presents] / c[presents].iloc[0]).mean(axis=1)
+    r_b = v_b.pct_change().reindex(rendement.index).fillna(0.0)
+
+    for l in lignes:                                                  # lignes encore ouvertes
+        trades.append({"ticker": l["ticker"], "date entrée": l["date"], "prix entrée": l["prix"],
+                       "date sortie": pd.NaT, "prix sortie": px.iloc[-1][l["ticker"]],
+                       "motif": "ouverte", "séances": len(dates) - 1 - l["i"],
+                       "performance": px.iloc[-1][l["ticker"]] / l["prix"] - 1})
+    return {"poids": poids, "rendement": rendement, "benchmark": r_b, "echange": echange,
+            "col": col, "regle": f"lignes (achat > {seuil_achat}, sortie < {seuil_sortie}, "
+                                 f"stop {stop})", "sens": "long_only",
+            "trades": pd.DataFrame(trades), "valeur": V}
