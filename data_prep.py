@@ -187,33 +187,19 @@ def indicators_to_long(indicators, tickers=None, field_level: int | None = None)
 # ---------------------------------------------------------------------------
 # 2. Variables issues des prix + cible
 # ---------------------------------------------------------------------------
-def _demi_vie(echelle: float) -> float:
-    """Demi-vie équivalente à une échelle de temps S (convention de Baz et al., 2015)."""
-    return np.log(0.5) / np.log(1 - 1 / echelle)
-
-
 def variables_momentum(prices: pd.DataFrame, sigma: pd.Series,
-                       horizons=(1, 5, 21, 63, 126, 252),
-                       macd=((4, 12), (8, 24), (32, 96))) -> pd.DataFrame:
-    """Momentum normalisé par la volatilité (format long, date x titre).
+                       horizons=(1, 5, 21, 63, 126, 252)) -> pd.DataFrame:
+    """Rendements normalisés par la volatilité (format long, date x titre).
 
-    ret_norm_k  = r(t-k -> t) / (sigma_t * racine(k))     k en séances : 1 j, 5 j, 1 mois,
-                                                           3 mois, 6 mois, 1 an
-    macd_S_L    = (MME_S - MME_L) / écart-type 63 j du cours, puis divisé par son propre
-                  écart-type sur 252 j (Baz et al., 2015).
+    ret_norm_k = r(t-k -> t) / (sigma_t * racine(k))     k en séances : 1 j, 5 j, 1 mois,
+                                                          3 mois, 6 mois, 1 an
+    Les MACD ne sont pas calculés ici : passez-les dans `indicators` (niveaux).
     """
     close_col = "Adj Close" if "Adj Close" in prices.columns else "Close"
     lc = np.log(prices[close_col]).groupby(level="ticker", group_keys=False)
     out = pd.DataFrame(index=prices.index)
     for k in horizons:
         out[f"ret_norm_{k}j"] = lc.diff(k) / (sigma * np.sqrt(k))
-    px = prices[close_col].groupby(level="ticker", group_keys=False)
-    for S, L in macd:
-        def _macd(p, S=S, L=L):
-            q = (p.ewm(halflife=_demi_vie(S)).mean() - p.ewm(halflife=_demi_vie(L)).mean()) \
-                / p.rolling(63).std()
-            return q / q.rolling(252).std()
-        out[f"macd_{S}_{L}"] = px.apply(_macd)
     return out
 
 
@@ -232,7 +218,6 @@ def price_features(prices: pd.DataFrame, horizon: int = 1,
                             connu en t (aucune fuite).
     variables : "classiques" -> ret_1d, ret_5d, ret_20d, vol_20d, volume_rel
                 "momentum"   -> rendements normalisés 1 j, 5 j, 21 j, 63 j, 126 j, 252 j
-                                + MACD 4/12, 8/24, 32/96 (voir variables_momentum)
 
     Les prix bruts NE sont PAS conservés comme variables : leur niveau dépend
     de l'action et de l'époque, et le modèle s'en servirait mal.
@@ -453,8 +438,7 @@ def prepare_dataset(prices,
       seuils_regime  : (25, 75) par défaut : ajoute deux indicatrices 0/1, régime bas et élevé.
 
     variables_prix : False pour retirer les rendements / volatilité calculés sur les prix.
-                     "momentum" pour les remplacer par les rendements normalisés (1 j à 1 an)
-                     et les 3 MACD (voir variables_momentum).
+                     "momentum" pour les remplacer par les rendements normalisés (1 j à 1 an).
     target         : "return", "direction", ou "return_vol" (rendement / vol, plafonné à +-20).
     scaler         : normalisation déjà apprise (celle de l'entraînement du modèle). À passer
                      pour préparer de NOUVELLES données en vue d'une prédiction (prevision.py) :
