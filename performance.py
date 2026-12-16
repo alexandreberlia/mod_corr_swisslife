@@ -1,5 +1,5 @@
 """
-Stratégie à partir des prévisions du modèle + mesures de performance.
+Stratégie à partir des prévisions du modèle + mesures de performance
 
     from performance import cours_cloture, strategie, evaluer, graphique
 
